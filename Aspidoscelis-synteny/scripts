@@ -39,3 +39,334 @@ primary/sexlineatushifiasm.kraken2.report \
 primary/sexlineatushifiasm.kraken2.out \
  /Volumes/Scratch/olivia/sexlineatus/hifi_sexlineatus/primary/
 sexlineatushifiasm.fa
+Step 6: Minimap 
+minimap2 -t 16 -ax asm5 /Volumes/Scratch/olivia/gularis/gularis_hifiasm/primary/gularishifiasm.fa /Volumes/Scratch/olivia/sexlineatus/hifi_sexlineatus/primary/sexlineatushifiasm.fa  > sexlineatus_aln.sam
+
+Step 7: BUSCO
+Completed on galaxy interface: https://galaxy-main.usegalaxy.org
+
+Step 8: Tiberius
+Install: git clone https://github.com/Gaius-Augustus/Tiberius
+cd Tiberius
+pip install .
+
+python tiberius.py \
+    --genome /Volumes/Scratch/olivia/gularis/gularis_hifiasm/primary/gularishifiasm.fa \
+    --model_cfg vertebrates \
+    --out /Volumes/Scratch/olivia/gularis/tiberius_gularis.gff \
+    --codingseq /Volumes/Scratch/olivia/gularis/tiberius_gularis.fa \
+    --protseq /Volumes/Scratch/olivia/gularis/tiberius_gularis.faa
+
+python tiberius.py \
+    --genome /Volumes/Scratch/olivia/sexlineatus/hifi_sexlineatus/primary/sexlineatushifiasm.fa \
+    --model_cfg vertebrates \
+    --out /Volumes/Scratch/olivia/sexlineatus/tiberius_sexlineatus.gff \
+    --codingseq /Volumes/Scratch/olivia/sexlineatus/tiberius_sexlineatus.fa \
+    --protseq /Volumes/Scratch/olivia/sexlineatus/tiberius_sexlineatus.faa
+
+awk '$3 == "gene"' /Volumes/Scratch/olivia/gularis/tiberius_gularis.gff | wc -l
+
+Step 9: Circos
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+from matplotlib.patches import Patch
+from pycirclize import Circos
+
+# Input files
+sex_fai = "sexlineatus/hifi_sexlineatus/primary/sexlineatushifiasm.fa.fai"
+
+gul_fai = "gularis/gularis_hifiasm/primary/gularishifiasm.fa.fai"
+
+sex_annotation = "/Volumes/Scratch/Sam/genome_pipeline/Aspidoscelis_sexlineatus/annotation/tiberius/tiberius.gtf"
+
+gul_annotation = "/Volumes/Scratch/olivia/gularis/tiberius_gularis.gff"
+
+paf_file = "sexlineatus_aln.paf"
+
+window_size = 1_000_000
+
+# Read genome assemblies
+def fai(path, pre):
+    d = pd.read_csv(
+        path,
+        sep="\t",
+        header=None,
+        usecols=[0, 1],
+        names=["c", "l"]
+    )
+
+    d = d[d.l >= 10_000_000].sort_values(
+        "l", ascending=False
+    )
+
+    return {
+        f"{pre}_{c}": int(l)
+        for c, l in zip(d.c, d.l)
+    }
+
+g1 = fai(sex_fai, "Asex")
+g2 = fai(gul_fai, "Agul")
+
+genomes = {**g1, **g2}
+
+#  Read Tiberius gene annotations
+def read_genes(path, pre):
+    d = pd.read_csv(
+        path,
+        sep="\t",
+        comment="#",
+        header=None,
+        names=[
+            "contig", "source", "feature",
+            "start", "end", "score",
+            "strand", "phase", "attributes"
+        ]
+    )
+
+    # Keep only predicted genes
+    d = d[d["feature"] == "gene"].copy()
+
+    # Match contig names in Circos
+    d["contig"] = pre + "_" + d["contig"].astype(str)
+
+    # Convert to zero-based coordinates
+    d["start"] = d["start"] - 1
+
+    return d
+
+sex_genes = read_genes(sex_annotation, "Asex")
+gul_genes = read_genes(gul_annotation, "Agul")
+
+genes = pd.concat(
+    [sex_genes, gul_genes],
+    ignore_index=True
+)
+
+print("A. sexlineatus predicted genes:", len(sex_genes))
+print("A. gularis predicted genes:", len(gul_genes))
+
+# Calculate gene density
+gene_density = {}
+
+for contig, length in genomes.items():
+
+    contig_genes = genes[
+        genes["contig"] == contig
+    ]
+
+    bins = np.append(
+        np.arange(0, length, window_size),
+        length
+    )
+
+    counts, edges = np.histogram(
+        contig_genes["start"],
+        bins=bins
+    )
+
+    widths = np.diff(edges)
+
+    # Normalize to genes per Mb
+    density = counts / (widths / 1_000_000)
+
+    gene_density[contig] = (
+        edges[:-1],
+        widths,
+        density
+    )
+
+max_density = max(
+    max(values[2])
+    for values in gene_density.values()
+)
+
+max_density = max(1, max_density)
+
+print("Maximum gene density:", max_density)
+
+print(
+    "Genes on plotted contigs:",
+    genes["contig"].isin(genomes).sum()
+)
+
+#  Read Minimap2 alignments
+p = pd.read_csv(
+    paf_file,
+    sep="\t",
+    header=None,
+    usecols=range(12)
+)
+
+p[0] = "Asex_" + p[0].astype(str)
+p[5] = "Agul_" + p[5].astype(str)
+
+# Original alignment filters
+p = p[
+    (p[10] >= 50000) &
+    (p[11] >= 60) &
+    p[0].isin(g1) &
+    p[5].isin(g2)
+]
+
+# Initialize Circos plot
+circos = Circos(
+    {
+        **g1,
+        **dict(reversed(list(g2.items())))
+    },
+    space=1
+)
+
+# Original contig colors
+col = {
+    c: plt.get_cmap("tab20")(i % 20)
+    for i, c in enumerate(g1)
+}
+
+sex_gene_color = "#4477AA"
+gul_gene_color = "#228833"
+
+# Add genome and gene density tracks
+for s in circos.sectors:
+
+    # Outer genome track
+    s.add_track((95, 100)).axis(
+        fc=col.get(s.name, "lightgrey")
+    )
+
+    # Contig labels
+    s.text(
+        s.name.split("_", 1)[1],
+        r=106,
+        size=6,
+        orientation="vertical"
+    )
+
+    # Gene density track
+    gene_track = s.add_track((80, 93))
+
+    gene_track.axis(
+        fc="#F5F5F5",
+        ec="lightgrey",
+        lw=0.3
+    )
+
+    starts, widths, density = gene_density[s.name]
+
+    centers = starts + widths / 2
+
+    if s.name.startswith("Asex_"):
+        gene_color = sex_gene_color
+    else:
+        gene_color = gul_gene_color
+
+    gene_track.bar(
+        centers,
+        density,
+        width=widths,
+        vmin=0,
+        vmax=max_density,
+        color=gene_color,
+        linewidth=0
+    )
+
+# Add species labels
+sex_sectors = [
+    s for s in circos.sectors
+    if s.name.startswith("Asex_")
+]
+
+gul_sectors = [
+    s for s in circos.sectors
+    if s.name.startswith("Agul_")
+]
+
+sex_angle = np.mean([
+    sex_sectors[0].deg_lim[0],
+    sex_sectors[-1].deg_lim[1]
+])
+
+gul_angle = np.mean([
+    gul_sectors[0].deg_lim[0],
+    gul_sectors[-1].deg_lim[1]
+])
+
+circos.text(
+    "A. sexlineatus",
+    r=140,
+    deg=sex_angle,
+    size=14,
+    fontstyle="italic"
+)
+
+circos.text(
+    "A. gularis",
+    r=140,
+    deg=gul_angle,
+    size=14,
+    fontstyle="italic"
+)
+
+#  Add Minimap2 alignment links
+for r in p.itertuples(index=False):
+
+    t = (
+        (r[7], r[8])
+        if r[4] == "+"
+        else (r[8], r[7])
+    )
+
+    circos.link(
+        (r[0], r[2], r[3]),
+        (r[5], *t),
+        r1=79,
+        r2=79,
+        color=col[r[0]],
+        alpha=0.5
+    )
+
+# Generate figure and legend
+
+fig = circos.plotfig(figsize=(12, 12))
+
+legend_elements = [
+    Patch(
+        facecolor=sex_gene_color,
+        label="A. sexlineatus gene density"
+    ),
+    Patch(
+        facecolor=gul_gene_color,
+        label="A. gularis gene density"
+    ),
+    Patch(
+        facecolor="lightgrey",
+        label="A. gularis contigs"
+    )
+]
+
+fig.legend(
+    handles=legend_elements,
+    loc="lower center",
+    bbox_to_anchor=(0.5, 0.01),
+    frameon=False,
+    fontsize=10,
+    title="Tiberius-predicted genes per Mb"
+)
+
+# Save figure
+fig.savefig(
+    "whiptail_circos_annotated.pdf",
+    bbox_inches="tight"
+)
+
+fig.savefig(
+    "whiptail_circos_annotated.png",
+    dpi=300,
+    bbox_inches="tight"
+)
+
+print(len(p), "links plotted")
+print("Circos plot successfully saved!")
+python whiptail_circos.py
+open whiptail_circos.pdf     
